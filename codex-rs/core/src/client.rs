@@ -35,6 +35,7 @@ use crate::api_bridge::CoreAuthProvider;
 use crate::api_bridge::auth_provider_from_auth;
 use crate::api_bridge::map_api_error;
 use crate::auth::UnauthorizedRecovery;
+use codex_api::ChatCompletionsClient as ApiChatCompletionsClient;
 use codex_api::CompactClient as ApiCompactClient;
 use codex_api::CompactionInput as ApiCompactionInput;
 use codex_api::MemoriesClient as ApiMemoriesClient;
@@ -64,6 +65,8 @@ use codex_otel::OtelManager;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
@@ -97,7 +100,9 @@ use crate::error::Result;
 use crate::flags::CODEX_RS_SSE_FIXTURE;
 use crate::model_provider_info::ModelProviderInfo;
 use crate::model_provider_info::WireApi;
+use crate::tools::spec::create_tools_json_for_chat_completions_api;
 use crate::tools::spec::create_tools_json_for_responses_api;
+use serde_json::json;
 
 pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-04";
@@ -398,7 +403,8 @@ impl ModelClient {
     /// If websockets are only enabled via model preference (no explicit feature flag), prefer the
     /// current v2 behavior.
     pub fn active_ws_version(&self, model_info: &ModelInfo) -> Option<ResponsesWebsocketVersion> {
-        if !self.state.provider.supports_websockets
+        if self.state.provider.wire_api != WireApi::Responses
+            || !self.state.provider.supports_websockets
             || self.state.disable_websockets.load(Ordering::Relaxed)
         {
             return None;
@@ -575,6 +581,55 @@ impl ModelClientSession {
         Ok(request)
     }
 
+    fn build_chat_completions_request(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("model".to_string(), json!(model_info.slug));
+        body.insert(
+            "messages".to_string(),
+            serde_json::Value::Array(build_chat_completion_messages(
+                &prompt.base_instructions.text,
+                &prompt.get_formatted_input(),
+            )),
+        );
+        body.insert("stream".to_string(), json!(true));
+        body.insert(
+            "stream_options".to_string(),
+            json!({
+                "include_usage": true,
+            }),
+        );
+
+        let tools = create_tools_json_for_chat_completions_api(&prompt.tools)?;
+        if !tools.is_empty() {
+            body.insert("tools".to_string(), serde_json::Value::Array(tools));
+            body.insert("tool_choice".to_string(), json!("auto"));
+            body.insert(
+                "parallel_tool_calls".to_string(),
+                json!(prompt.parallel_tool_calls),
+            );
+        }
+
+        if let Some(schema) = prompt.output_schema.clone() {
+            body.insert(
+                "response_format".to_string(),
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "output",
+                        "strict": true,
+                        "schema": schema,
+                    }
+                }),
+            );
+        }
+
+        Ok(serde_json::Value::Object(body))
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Builds shared Responses API transport options and request-body options.
     ///
@@ -599,6 +654,17 @@ impl ModelClientSession {
             compression,
             turn_state: Some(Arc::clone(&self.turn_state)),
         }
+    }
+
+    fn build_chat_completions_headers(&self, turn_metadata_header: Option<&str>) -> ApiHeaderMap {
+        let turn_metadata_header = parse_turn_metadata_header(turn_metadata_header);
+        let mut headers = build_responses_headers(
+            self.client.state.beta_features_header.as_deref(),
+            None,
+            turn_metadata_header.as_ref(),
+        );
+        headers.extend(self.client.build_subagent_headers());
+        headers
     }
 
     fn get_incremental_items(
@@ -848,6 +914,47 @@ impl ModelClientSession {
         }
     }
 
+    async fn stream_chat_completions_api(
+        &self,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        otel_manager: &OtelManager,
+        turn_metadata_header: Option<&str>,
+    ) -> Result<ResponseStream> {
+        let auth_manager = self.client.state.auth_manager.clone();
+        let mut auth_recovery = auth_manager
+            .as_ref()
+            .map(super::auth::AuthManager::unauthorized_recovery);
+
+        loop {
+            let client_setup = self.client.current_client_setup().await?;
+            let transport = ReqwestTransport::new(build_reqwest_client());
+            let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(otel_manager);
+            let request = self.build_chat_completions_request(prompt, model_info)?;
+            let headers = self.build_chat_completions_headers(turn_metadata_header);
+            let client = ApiChatCompletionsClient::new(
+                transport,
+                client_setup.api_provider,
+                client_setup.api_auth,
+            )
+            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+
+            match client.stream(request, headers).await {
+                Ok(stream) => {
+                    let (stream, _) = map_response_stream(stream, otel_manager.clone());
+                    return Ok(stream);
+                }
+                Err(ApiError::Transport(
+                    unauthorized_transport @ TransportError::Http { status, .. },
+                )) if status == StatusCode::UNAUTHORIZED => {
+                    handle_unauthorized(unauthorized_transport, &mut auth_recovery).await?;
+                    continue;
+                }
+                Err(err) => return Err(map_api_error(err)),
+            }
+        }
+    }
+
     /// Streams a turn via the Responses API over WebSocket transport.
     #[allow(clippy::too_many_arguments)]
     async fn stream_responses_websocket(
@@ -1056,6 +1163,17 @@ impl ModelClientSession {
                 )
                 .await
             }
+            WireApi::Chat => {
+                let _ = effort;
+                let _ = summary;
+                self.stream_chat_completions_api(
+                    prompt,
+                    model_info,
+                    otel_manager,
+                    turn_metadata_header,
+                )
+                .await
+            }
         }
     }
 
@@ -1133,6 +1251,183 @@ fn build_responses_headers(
         headers.insert(X_CODEX_TURN_METADATA_HEADER, header_value.clone());
     }
     headers
+}
+
+fn build_chat_completion_messages(
+    instructions: &str,
+    input: &[ResponseItem],
+) -> Vec<serde_json::Value> {
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": instructions,
+    })];
+    let mut supported_custom_tool_calls = std::collections::HashSet::new();
+
+    for item in input {
+        match item {
+            ResponseItem::Message { role, content, .. } => {
+                if let Some(message) = chat_message_from_response_item(role, content) {
+                    messages.push(message);
+                }
+            }
+            ResponseItem::FunctionCall {
+                name,
+                arguments,
+                call_id,
+                ..
+            } => {
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments,
+                        }
+                    }]
+                }));
+            }
+            ResponseItem::FunctionCallOutput { call_id, output } => {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": chat_tool_output_text(output),
+                }));
+            }
+            ResponseItem::CustomToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } if name == "apply_patch" => {
+                supported_custom_tool_calls.insert(call_id.clone());
+                let arguments = serde_json::to_string(&json!({ "input": input }))
+                    .unwrap_or_else(|_| "{\"input\":\"\"}".to_string());
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": arguments,
+                        }
+                    }]
+                }));
+            }
+            ResponseItem::CustomToolCallOutput { call_id, output }
+                if supported_custom_tool_calls.contains(call_id) =>
+            {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": output,
+                }));
+            }
+            ResponseItem::Reasoning { .. }
+            | ResponseItem::LocalShellCall { .. }
+            | ResponseItem::CustomToolCall { .. }
+            | ResponseItem::CustomToolCallOutput { .. }
+            | ResponseItem::WebSearchCall { .. }
+            | ResponseItem::GhostSnapshot { .. }
+            | ResponseItem::Compaction { .. }
+            | ResponseItem::Other => {}
+        }
+    }
+
+    messages
+}
+
+fn chat_message_from_response_item(
+    role: &str,
+    content: &[ContentItem],
+) -> Option<serde_json::Value> {
+    let role = match role {
+        "developer" => "system",
+        other => other,
+    };
+
+    match role {
+        "assistant" => {
+            let text = content
+                .iter()
+                .filter_map(|item| match item {
+                    ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+                        Some(text.as_str())
+                    }
+                    ContentItem::InputImage { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() {
+                None
+            } else {
+                Some(json!({
+                    "role": role,
+                    "content": text,
+                }))
+            }
+        }
+        "system" | "user" => {
+            let has_images = content
+                .iter()
+                .any(|item| matches!(item, ContentItem::InputImage { .. }));
+            if has_images {
+                let parts = content
+                    .iter()
+                    .map(|item| match item {
+                        ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+                            json!({
+                                "type": "text",
+                                "text": text,
+                            })
+                        }
+                        ContentItem::InputImage { image_url } => json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": image_url,
+                            }
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(json!({
+                        "role": role,
+                        "content": parts,
+                    }))
+                }
+            } else {
+                let text = content
+                    .iter()
+                    .filter_map(|item| match item {
+                        ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+                            Some(text.as_str())
+                        }
+                        ContentItem::InputImage { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(json!({
+                        "role": role,
+                        "content": text,
+                    }))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn chat_tool_output_text(output: &FunctionCallOutputPayload) -> String {
+    output.body.to_text().unwrap_or_default()
 }
 
 fn map_response_stream<S>(

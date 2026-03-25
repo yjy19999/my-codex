@@ -1461,6 +1461,53 @@ pub fn create_tools_json_for_responses_api(
     Ok(tools_json)
 }
 
+pub fn create_tools_json_for_chat_completions_api(
+    tools: &[ToolSpec],
+) -> crate::error::Result<Vec<serde_json::Value>> {
+    let mut tools_json = Vec::new();
+
+    for tool in tools {
+        let Some(tool) = chat_completions_tool_json(tool)? else {
+            continue;
+        };
+        tools_json.push(tool);
+    }
+
+    Ok(tools_json)
+}
+
+fn chat_completions_tool_json(tool: &ToolSpec) -> crate::error::Result<Option<serde_json::Value>> {
+    match tool {
+        ToolSpec::Function(tool) => Ok(Some(chat_function_tool_to_json(tool)?)),
+        ToolSpec::Freeform(tool) if tool.name == "apply_patch" => {
+            let ToolSpec::Function(tool) = create_apply_patch_json_tool() else {
+                unreachable!("apply_patch JSON tool should be function-shaped");
+            };
+            Ok(Some(chat_function_tool_to_json(&tool)?))
+        }
+        ToolSpec::LocalShell {} => {
+            let ToolSpec::Function(tool) = create_shell_tool(false) else {
+                unreachable!("shell tool should be function-shaped");
+            };
+            Ok(Some(chat_function_tool_to_json(&tool)?))
+        }
+        ToolSpec::Freeform(_) | ToolSpec::WebSearch { .. } => Ok(None),
+    }
+}
+
+fn chat_function_tool_to_json(tool: &ResponsesApiTool) -> crate::error::Result<serde_json::Value> {
+    let parameters = serde_json::to_value(&tool.parameters)?;
+    Ok(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": parameters,
+            "strict": tool.strict,
+        }
+    }))
+}
+
 pub(crate) fn mcp_tool_to_openai_tool(
     fully_qualified_name: String,
     tool: rmcp::model::Tool,
@@ -3257,7 +3304,7 @@ Examples of valid command strings:
     }
 
     #[test]
-    fn chat_tools_include_top_level_name() {
+    fn responses_tools_include_top_level_name() {
         let properties =
             BTreeMap::from([("foo".to_string(), JsonSchema::String { description: None })]);
         let tools = vec![ToolSpec::Function(ResponsesApiTool {
@@ -3286,6 +3333,62 @@ Examples of valid command strings:
                     },
                 },
             })]
+        );
+    }
+
+    #[test]
+    fn chat_tools_wrap_function_payload_inside_function_object() {
+        let properties =
+            BTreeMap::from([("foo".to_string(), JsonSchema::String { description: None })]);
+        let tools = vec![ToolSpec::Function(ResponsesApiTool {
+            name: "demo".to_string(),
+            description: "A demo tool".to_string(),
+            strict: false,
+            parameters: JsonSchema::Object {
+                properties,
+                required: None,
+                additional_properties: None,
+            },
+        })];
+
+        let chat_json = create_tools_json_for_chat_completions_api(&tools).unwrap();
+        assert_eq!(
+            chat_json,
+            vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "demo",
+                    "description": "A demo tool",
+                    "strict": false,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "foo": { "type": "string" }
+                        },
+                    },
+                },
+            })]
+        );
+    }
+
+    #[test]
+    fn chat_tools_convert_apply_patch_and_skip_unsupported_tools() {
+        let tools = vec![
+            create_apply_patch_freeform_tool(),
+            create_js_repl_tool(),
+            ToolSpec::WebSearch {
+                external_web_access: Some(false),
+            },
+        ];
+
+        let chat_json = create_tools_json_for_chat_completions_api(&tools).unwrap();
+        let ToolSpec::Function(apply_patch) = create_apply_patch_json_tool() else {
+            panic!("apply_patch JSON tool should be function-shaped");
+        };
+        assert_eq!(chat_json.len(), 1);
+        assert_eq!(
+            chat_json,
+            vec![chat_function_tool_to_json(&apply_patch).unwrap()]
         );
     }
 }
