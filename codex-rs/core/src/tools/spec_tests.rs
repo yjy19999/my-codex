@@ -3079,6 +3079,10 @@ fn chat_tools_convert_apply_patch_and_skip_unsupported_tools() {
         create_js_repl_tool(),
         ToolSpec::WebSearch {
             external_web_access: Some(false),
+            filters: None,
+            user_location: None,
+            search_context_size: None,
+            search_content_types: None,
         },
     ];
 

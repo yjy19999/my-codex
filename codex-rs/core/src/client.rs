@@ -1600,9 +1600,9 @@ fn build_chat_completion_messages(
                     }]
                 }));
             }
-            ResponseItem::CustomToolCallOutput { call_id, output }
-                if supported_custom_tool_calls.contains(call_id) =>
-            {
+            ResponseItem::CustomToolCallOutput {
+                call_id, output, ..
+            } if supported_custom_tool_calls.contains(call_id) => {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -1613,7 +1613,10 @@ fn build_chat_completion_messages(
             | ResponseItem::LocalShellCall { .. }
             | ResponseItem::CustomToolCall { .. }
             | ResponseItem::CustomToolCallOutput { .. }
+            | ResponseItem::ToolSearchCall { .. }
+            | ResponseItem::ToolSearchOutput { .. }
             | ResponseItem::WebSearchCall { .. }
+            | ResponseItem::ImageGenerationCall { .. }
             | ResponseItem::GhostSnapshot { .. }
             | ResponseItem::Compaction { .. }
             | ResponseItem::Other => {}

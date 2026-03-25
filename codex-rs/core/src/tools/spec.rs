@@ -2531,7 +2531,10 @@ fn chat_completions_tool_json(tool: &ToolSpec) -> crate::error::Result<Option<se
             };
             Ok(Some(chat_function_tool_to_json(&tool)?))
         }
-        ToolSpec::Freeform(_) | ToolSpec::WebSearch { .. } => Ok(None),
+        ToolSpec::ToolSearch { .. }
+        | ToolSpec::ImageGeneration { .. }
+        | ToolSpec::Freeform(_)
+        | ToolSpec::WebSearch { .. } => Ok(None),
     }
 }
 

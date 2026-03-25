@@ -299,10 +299,10 @@ pub async fn process_chat_completion_sse(
                 }
             }
 
-            if choice.finish_reason.is_some() {
-                if flush_chat_stream_items(&mut state, &tx_event).await {
-                    return;
-                }
+            if choice.finish_reason.is_some()
+                && flush_chat_stream_items(&mut state, &tx_event).await
+            {
+                return;
             }
         }
     }
@@ -338,6 +338,7 @@ async fn flush_chat_stream_items(
             let item = ResponseItem::FunctionCall {
                 id: None,
                 name: tool_call.name,
+                namespace: None,
                 arguments: tool_call.arguments,
                 call_id: tool_call.id,
             };
@@ -370,7 +371,6 @@ async fn complete_chat_stream(
         .send(Ok(ResponseEvent::Completed {
             response_id,
             token_usage: state.usage.take(),
-            can_append: false,
         }))
         .await
         .is_err()
@@ -413,7 +413,6 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
-                can_append,
             } => {
                 assert_eq!(response_id, "chatcmpl-1".to_string());
                 assert_eq!(
@@ -426,7 +425,6 @@ mod tests {
                         total_tokens: 3,
                     })
                 );
-                assert!(!can_append);
             }
             other => panic!("expected completed event, got {other:?}"),
         }
@@ -461,11 +459,13 @@ mod tests {
             ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
                 id,
                 name,
+                namespace,
                 arguments,
                 call_id,
             }) => {
                 assert_eq!(id, None);
                 assert_eq!(name, "shell".to_string());
+                assert_eq!(namespace, None);
                 assert_eq!(arguments, "{\"command\":[\"pwd\"]}".to_string());
                 assert_eq!(call_id, "call_1".to_string());
             }
@@ -475,11 +475,9 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
-                can_append,
             } => {
                 assert_eq!(response_id, "chatcmpl-2".to_string());
                 assert_eq!(token_usage, None);
-                assert!(!can_append);
             }
             other => panic!("expected completed event, got {other:?}"),
         }
@@ -539,7 +537,6 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
-                can_append,
             } => {
                 assert_eq!(response_id, "chatcmpl-3".to_string());
                 assert_eq!(
@@ -552,7 +549,6 @@ mod tests {
                         total_tokens: 12,
                     })
                 );
-                assert!(!can_append);
             }
             other => panic!("expected completed event, got {other:?}"),
         }
