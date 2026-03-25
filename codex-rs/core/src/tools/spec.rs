@@ -2501,6 +2501,53 @@ fn push_tool_spec(
     }
 }
 
+pub fn create_tools_json_for_chat_completions_api(
+    tools: &[ToolSpec],
+) -> crate::error::Result<Vec<serde_json::Value>> {
+    let mut tools_json = Vec::new();
+
+    for tool in tools {
+        let Some(tool) = chat_completions_tool_json(tool)? else {
+            continue;
+        };
+        tools_json.push(tool);
+    }
+
+    Ok(tools_json)
+}
+
+fn chat_completions_tool_json(tool: &ToolSpec) -> crate::error::Result<Option<serde_json::Value>> {
+    match tool {
+        ToolSpec::Function(tool) => Ok(Some(chat_function_tool_to_json(tool)?)),
+        ToolSpec::Freeform(tool) if tool.name == "apply_patch" => {
+            let ToolSpec::Function(tool) = create_apply_patch_json_tool() else {
+                unreachable!("apply_patch JSON tool should be function-shaped");
+            };
+            Ok(Some(chat_function_tool_to_json(&tool)?))
+        }
+        ToolSpec::LocalShell {} => {
+            let ToolSpec::Function(tool) = create_shell_tool(false) else {
+                unreachable!("shell tool should be function-shaped");
+            };
+            Ok(Some(chat_function_tool_to_json(&tool)?))
+        }
+        ToolSpec::Freeform(_) | ToolSpec::WebSearch { .. } => Ok(None),
+    }
+}
+
+fn chat_function_tool_to_json(tool: &ResponsesApiTool) -> crate::error::Result<serde_json::Value> {
+    let parameters = serde_json::to_value(&tool.parameters)?;
+    Ok(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": parameters,
+            "strict": tool.strict,
+        }
+    }))
+}
+
 pub(crate) fn mcp_tool_to_openai_tool(
     fully_qualified_name: String,
     tool: rmcp::model::Tool,

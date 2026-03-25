@@ -3034,3 +3034,61 @@ fn chat_tools_include_top_level_name() {
         })]
     );
 }
+
+#[test]
+fn chat_tools_wrap_function_payload_inside_function_object() {
+    let properties =
+        BTreeMap::from([("foo".to_string(), JsonSchema::String { description: None })]);
+    let tools = vec![ToolSpec::Function(ResponsesApiTool {
+        name: "demo".to_string(),
+        description: "A demo tool".to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::Object {
+            properties,
+            required: None,
+            additional_properties: None,
+        },
+        output_schema: None,
+    })];
+
+    let chat_json = create_tools_json_for_chat_completions_api(&tools).unwrap();
+    assert_eq!(
+        chat_json,
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "demo",
+                "description": "A demo tool",
+                "strict": false,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "foo": { "type": "string" }
+                    },
+                },
+            },
+        })]
+    );
+}
+
+#[test]
+fn chat_tools_convert_apply_patch_and_skip_unsupported_tools() {
+    let tools = vec![
+        create_apply_patch_freeform_tool(),
+        create_js_repl_tool(),
+        ToolSpec::WebSearch {
+            external_web_access: Some(false),
+        },
+    ];
+
+    let chat_json = create_tools_json_for_chat_completions_api(&tools).unwrap();
+    let ToolSpec::Function(apply_patch) = create_apply_patch_json_tool() else {
+        panic!("apply_patch JSON tool should be function-shaped");
+    };
+    assert_eq!(chat_json.len(), 1);
+    assert_eq!(
+        chat_json,
+        vec![chat_function_tool_to_json(&apply_patch).unwrap()]
+    );
+}
