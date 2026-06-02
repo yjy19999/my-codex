@@ -1,6 +1,6 @@
 pub mod chat_completions;
-pub mod responses;
+pub(crate) mod responses;
 
-pub use responses::process_sse;
+pub(crate) use responses::ResponsesStreamEvent;
+pub(crate) use responses::process_responses_event;
 pub use responses::spawn_response_stream;
-pub use responses::stream_from_fixture;
