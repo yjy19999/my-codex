@@ -2,6 +2,7 @@ use super::sanitize_user_agent;
 use super::*;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
+use std::path::Path;
 
 #[test]
 fn test_get_codex_user_agent() {
@@ -122,4 +123,17 @@ fn test_macos() {
     ))
     .unwrap();
     assert!(re.is_match(&user_agent));
+}
+
+#[test]
+fn rust_test_binary_detection_matches_target_deps_paths() {
+    assert!(is_rust_test_binary(Path::new(
+        "/tmp/repo/target/debug/deps/codex_core-123456"
+    )));
+    assert!(is_rust_test_binary(Path::new(
+        "/tmp/repo/target/release/deps/codex_login-abcdef"
+    )));
+    assert!(!is_rust_test_binary(Path::new(
+        "/tmp/repo/target/debug/codex"
+    )));
 }

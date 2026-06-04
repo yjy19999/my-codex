@@ -21,6 +21,7 @@ use tracing::debug;
 use tracing::trace;
 
 const OPENAI_MODEL_HEADER: &str = "openai-model";
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 pub fn spawn_chat_completions_stream(
     stream_response: StreamResponse,
@@ -32,6 +33,11 @@ pub fn spawn_chat_completions_stream(
         .headers
         .get(OPENAI_MODEL_HEADER)
         .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let upstream_request_id = stream_response
+        .headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
     let (tx_event, rx_event) = mpsc::channel::<Result<ResponseEvent, ApiError>>(1600);
 
@@ -45,7 +51,7 @@ pub fn spawn_chat_completions_stream(
         process_chat_completion_sse(stream_response.bytes, tx_event, idle_timeout, telemetry).await;
     });
 
-    ResponseStream { rx_event }
+    ResponseStream { rx_event, upstream_request_id }
 }
 
 #[derive(Debug, Default)]
@@ -238,7 +244,6 @@ pub async fn process_chat_completion_sse(
                         content: vec![ContentItem::OutputText {
                             text: String::new(),
                         }],
-                        end_turn: None,
                         phase: None,
                     })))
                     .await
@@ -260,7 +265,6 @@ pub async fn process_chat_completion_sse(
                             content: vec![ContentItem::OutputText {
                                 text: String::new(),
                             }],
-                            end_turn: None,
                             phase: None,
                         })))
                         .await
@@ -319,7 +323,6 @@ async fn flush_chat_stream_items(
             content: vec![ContentItem::OutputText {
                 text: std::mem::take(&mut state.assistant_text),
             }],
-            end_turn: None,
             phase: None,
         };
         if tx_event
@@ -371,6 +374,7 @@ async fn complete_chat_stream(
         .send(Ok(ResponseEvent::Completed {
             response_id,
             token_usage: state.usage.take(),
+            end_turn: Some(true),
         }))
         .await
         .is_err()
@@ -413,6 +417,7 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                end_turn,
             } => {
                 assert_eq!(response_id, "chatcmpl-1".to_string());
                 assert_eq!(
@@ -425,6 +430,7 @@ mod tests {
                         total_tokens: 3,
                     })
                 );
+                assert_eq!(end_turn, Some(true));
             }
             other => panic!("expected completed event, got {other:?}"),
         }
@@ -475,9 +481,11 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                end_turn,
             } => {
                 assert_eq!(response_id, "chatcmpl-2".to_string());
                 assert_eq!(token_usage, None);
+                assert_eq!(end_turn, Some(true));
             }
             other => panic!("expected completed event, got {other:?}"),
         }
@@ -537,6 +545,7 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                end_turn,
             } => {
                 assert_eq!(response_id, "chatcmpl-3".to_string());
                 assert_eq!(
@@ -549,6 +558,7 @@ mod tests {
                         total_tokens: 12,
                     })
                 );
+                assert_eq!(end_turn, Some(true));
             }
             other => panic!("expected completed event, got {other:?}"),
         }

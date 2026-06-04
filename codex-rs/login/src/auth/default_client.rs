@@ -13,6 +13,7 @@ use codex_terminal_detection::user_agent;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
 use reqwest::header::USER_AGENT;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::RwLock;
@@ -220,8 +221,12 @@ pub fn build_reqwest_client() -> reqwest::Client {
 /// Callers that need a structured CA-loading failure instead of the legacy logged fallback can use
 /// this method directly.
 pub fn try_build_reqwest_client() -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    let mut builder = reqwest::Client::builder().default_headers(default_headers());
-    if is_sandboxed() {
+    let ua = get_codex_user_agent();
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent(ua)
+        .default_headers(default_headers());
+    if should_disable_proxy_autodetection() {
         builder = builder.no_proxy();
     }
     builder = with_chatgpt_cloudflare_cookie_store(builder);
@@ -249,6 +254,20 @@ pub fn default_headers() -> HeaderMap {
 
 fn is_sandboxed() -> bool {
     std::env::var("CODEX_SANDBOX").as_deref() == Ok("seatbelt")
+}
+
+fn should_disable_proxy_autodetection() -> bool {
+    is_sandboxed()
+        || std::env::current_exe()
+            .ok()
+            .as_deref()
+            .is_some_and(is_rust_test_binary)
+}
+
+fn is_rust_test_binary(path: &Path) -> bool {
+    // Cargo test binaries live under `target/{profile}/deps/`.
+    path.components()
+        .any(|component| component.as_os_str() == "deps")
 }
 
 #[cfg(test)]

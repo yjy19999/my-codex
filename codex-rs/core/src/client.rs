@@ -134,7 +134,6 @@ use codex_response_debug_context::extract_response_debug_context_from_api_error;
 use codex_response_debug_context::telemetry_api_error_message;
 use codex_response_debug_context::telemetry_transport_error_message;
 use codex_tools::create_tools_json_for_chat_completions_api;
-use codex_tools::create_tools_json_for_responses_api;
 use serde_json::json;
 
 pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
@@ -1412,17 +1411,17 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         turn_metadata_header: Option<&str>,
     ) -> Result<ResponseStream> {
-        let auth_manager = self.client.state.auth_manager.clone();
+        let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
-            .map(super::auth::AuthManager::unauthorized_recovery);
+            .map(AuthManager::unauthorized_recovery);
 
         loop {
             let client_setup = self.client.current_client_setup().await?;
             let transport = ReqwestTransport::new(build_reqwest_client());
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
-                &client_setup.api_auth,
+                client_setup.api_auth.as_ref(),
                 PendingUnauthorizedRetry::default(),
             );
             let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
@@ -1442,7 +1441,11 @@ impl ModelClientSession {
 
             match client.stream(request, headers).await {
                 Ok(stream) => {
-                    let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+                    let (stream, _) = map_response_stream(
+                        stream,
+                        session_telemetry.clone(),
+                        InferenceTraceAttempt::disabled(),
+                    );
                     return Ok(stream);
                 }
                 Err(ApiError::Transport(
@@ -1930,8 +1933,9 @@ fn build_chat_completion_messages(
             | ResponseItem::ToolSearchOutput { .. }
             | ResponseItem::WebSearchCall { .. }
             | ResponseItem::ImageGenerationCall { .. }
-            | ResponseItem::GhostSnapshot { .. }
             | ResponseItem::Compaction { .. }
+            | ResponseItem::CompactionTrigger
+            | ResponseItem::ContextCompaction { .. }
             | ResponseItem::Other => {}
         }
     }
@@ -1983,7 +1987,7 @@ fn chat_message_from_response_item(
                                 "text": text,
                             })
                         }
-                        ContentItem::InputImage { image_url } => json!({
+                        ContentItem::InputImage { image_url, .. } => json!({
                             "type": "image_url",
                             "image_url": {
                                 "url": image_url,

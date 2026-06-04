@@ -114,13 +114,24 @@ fn chat_completions_tool_json(tool: &ToolSpec) -> Result<Option<Value>, serde_js
         ToolSpec::Function(f) => Ok(Some(chat_function_tool_to_json(f)?)),
         ToolSpec::Freeform(f) if f.name == "apply_patch" => {
             // Convert the apply_patch freeform tool into a standard function tool
-            // for the Chat Completions API.
+            // for the Chat Completions API. FreeformTool does not carry a JSON
+            // schema, so we use a generic string-based schema here.
             Ok(Some(serde_json::json!({
                 "type": "function",
                 "function": {
                     "name": f.name,
                     "description": f.description,
-                    "parameters": serde_json::to_value(&f.parameters)?,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "patch": {
+                                "type": "string",
+                                "description": "The patch content to apply"
+                            }
+                        },
+                        "required": ["patch"],
+                        "additionalProperties": false,
+                    },
                     "strict": false,
                 }
             })))
